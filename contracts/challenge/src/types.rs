@@ -9,7 +9,7 @@ use soroban_sdk::{contracterror, contracttype, Address, Vec};
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum Error {
-    /// An amount was zero or negative.
+    /// An amount is invalid for the operation.
     InvalidAmount = 1,
     /// A challenge parameter is out of range (see [`ChallengeConfig`]).
     InvalidParameters = 2,
@@ -42,6 +42,10 @@ pub enum Error {
     SplitAlreadyDistributed = 15,
     /// The challenge is fully settled; its reward pool is gone.
     ChallengeClosed = 16,
+    /// No entry fee has been configured for the challenge.
+    EntryFeeNotConfigured = 17,
+    /// A leaderboard score is negative.
+    InvalidScore = 18,
 }
 
 /// How a participant's success is measured. The unit of
@@ -180,6 +184,33 @@ pub struct RewardSplit {
     pub total_paid: i128,
 }
 
+/// Entry-fee settings and accounting for one challenge.
+///
+/// Stored under [`DataKey::EntryFee`] in persistent storage.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct EntryFeeState {
+    pub challenge_id: u64,
+    /// Additional fee charged per participant in addition to the refundable stake.
+    pub amount: i128,
+    /// Fees accrued from joins and not yet transferred to the creator.
+    pub accrued: i128,
+    /// Fees transferred to the creator over the challenge's lifetime.
+    pub total_collected: i128,
+    pub configured_at: u64,
+}
+
+/// One participant's persisted score and the timestamp of its latest update.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct LeaderboardEntry {
+    pub challenge_id: u64,
+    pub participant: Address,
+    /// Nonnegative score set by the challenge creator.
+    pub score: i128,
+    pub updated_at: u64,
+}
+
 /// Storage keys.
 #[contracttype]
 #[derive(Clone)]
@@ -194,4 +225,8 @@ pub enum DataKey {
     Participant(u64, Address),
     /// [`RewardSplit`] by challenge id (persistent).
     RewardSplit(u64),
+    /// [`EntryFeeState`] by challenge id (persistent).
+    EntryFee(u64),
+    /// [`LeaderboardEntry`] by challenge id and participant (persistent).
+    Score(u64, Address),
 }

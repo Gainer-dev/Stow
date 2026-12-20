@@ -8,8 +8,9 @@
 //!
 //! 1. **Create** — [`ChallengeContract::create_challenge`] opens a challenge
 //!    with a [`ChallengeConfig`]. Emits `(challenge, created)`.
-//! 2. **Join** — [`ChallengeContract::join`] pays the entry stake. Open until
-//!    the deadline. Emits `(challenge, joined)`.
+//! 2. **Join** — [`ChallengeContract::join`] pays the entry stake and any
+//!    configured additional entry fee. Open until the deadline. Emits
+//!    `(challenge, joined)`.
 //! 3. **Save** — [`ChallengeContract::deposit`] saves toward the goal and
 //!    updates the participant's progress. Emits `(challenge, progress)`.
 //! 4. **Settle** — after the deadline, [`ChallengeContract::settle`] pays out
@@ -37,13 +38,27 @@
 //! [`ChallengeContract::distribute_rewards`] then pays the whole remaining
 //! pool to the recipients after the deadline. Both entrypoints emit their
 //! `SplitConfigured` and `RewardsDistributed` events.
+//!
+//! The creator may also manage per-participant leaderboard scores with
+//! [`ChallengeContract::update_score`]; scores are stored persistently and
+//! queried in descending order by [`ChallengeContract::get_leaderboard`].
 
+mod entry_fee;
+mod leaderboard;
 mod reward_split;
 mod types;
 
 #[cfg(test)]
 #[path = "test/challenge_test.rs"]
 mod challenge_test;
+
+#[cfg(test)]
+#[path = "test/entry_fee_test.rs"]
+mod entry_fee_test;
+
+#[cfg(test)]
+#[path = "test/leaderboard_test.rs"]
+mod leaderboard_test;
 
 #[cfg(test)]
 #[path = "test/reward_split_test.rs"]
@@ -53,8 +68,8 @@ use soroban_sdk::{contract, contractimpl, symbol_short, token, Address, Env, Vec
 
 pub use crate::reward_split::{MAX_SPLIT_RECIPIENTS, TOTAL_SHARE_BPS};
 pub use crate::types::{
-    Challenge, ChallengeConfig, ChallengeKind, ChallengeStatus, DataKey, Error, Participant,
-    RewardSplit,
+    Challenge, ChallengeConfig, ChallengeKind, ChallengeStatus, DataKey, EntryFeeState, Error,
+    LeaderboardEntry, Participant, RewardSplit,
 };
 
 /// Most participants a single challenge can hold. Settlement walks the
@@ -182,11 +197,26 @@ impl ChallengeContract {
         }
 
         let stake = challenge.config.entry_fee;
+        let fee_key = DataKey::EntryFee(challenge_id);
+        let mut entry_fee: Option<EntryFeeState> = env.storage().persistent().get(&fee_key);
+        let fee = if let Some(state) = &entry_fee {
+            bump(&env, &fee_key);
+            state.amount
+        } else {
+            0
+        };
+        let payment = stake.checked_add(fee).ok_or(Error::Overflow)?;
         token::Client::new(&env, &challenge.config.token).transfer(
             &participant,
             &env.current_contract_address(),
-            &stake,
+            &payment,
         );
+
+        if let Some(state) = entry_fee.as_mut() {
+            state.accrued = state.accrued.checked_add(fee).ok_or(Error::Overflow)?;
+            env.storage().persistent().set(&fee_key, state);
+            bump(&env, &fee_key);
+        }
 
         save_participant(
             &env,
@@ -204,6 +234,7 @@ impl ChallengeContract {
                 payout: 0,
             },
         );
+        leaderboard::initialize(&env, challenge_id, participant.clone(), now);
         let mut list = load_participants(&env, challenge_id)?;
         list.push_back(participant.clone());
         save_participants(&env, challenge_id, &list);
@@ -391,6 +422,61 @@ impl ChallengeContract {
     /// - [`Error::Overflow`]                on arithmetic overflow.
     pub fn distribute_rewards(env: Env, caller: Address, challenge_id: u64) -> Result<i128, Error> {
         reward_split::distribute(&env, caller, challenge_id)
+    }
+
+    /// Configure an additional fee paid by each participant when joining.
+    /// The challenge creator may set or change it only before anyone joins.
+    /// A zero fee disables the charge. Emits `EntryFeeSet`.
+    pub fn set_entry_fee(
+        env: Env,
+        creator: Address,
+        challenge_id: u64,
+        amount: i128,
+    ) -> Result<(), Error> {
+        entry_fee::set(&env, creator, challenge_id, amount)
+    }
+
+    /// Transfer accrued entry fees from the contract to the challenge creator.
+    /// Returns the amount collected. Emits `EntryFeeCollected`.
+    pub fn collect_entry_fee(
+        env: Env,
+        creator: Address,
+        challenge_id: u64,
+    ) -> Result<i128, Error> {
+        entry_fee::collect(&env, creator, challenge_id)
+    }
+
+    /// Read the configured fee and the amount accrued but not yet collected.
+    pub fn get_entry_fee(env: Env, challenge_id: u64) -> Option<EntryFeeState> {
+        entry_fee::get(&env, challenge_id)
+    }
+
+    /// Set a participant's nonnegative leaderboard score. The challenge
+    /// creator may update scores only while the challenge is open.
+    ///
+    /// # Errors
+    /// - [`Error::NotFound`]        if the challenge does not exist.
+    /// - [`Error::Unauthorized`]    if `creator` did not create the challenge.
+    /// - [`Error::InvalidScore`]    if `score` is negative.
+    /// - [`Error::NotAParticipant`] if `participant` has not joined.
+    /// - [`Error::ChallengeEnded`]  if the challenge is no longer open.
+    pub fn update_score(
+        env: Env,
+        creator: Address,
+        challenge_id: u64,
+        participant: Address,
+        score: i128,
+    ) -> Result<(), Error> {
+        leaderboard::update(&env, creator, challenge_id, participant, score)
+    }
+
+    /// Return participants ordered by score descending. Ties retain join order.
+    /// Emits `LeaderboardQueried`.
+    ///
+    /// # Errors
+    /// - [`Error::NotFound`] if the challenge does not exist.
+    pub fn get_leaderboard(env: Env, challenge_id: u64) -> Result<Vec<LeaderboardEntry>, Error> {
+        leaderboard::get(&env, challenge_id)
     }
 
     /// Read a challenge's reward split, if one is configured.
