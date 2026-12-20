@@ -75,6 +75,7 @@ mod deadline;
 mod milestones;
 mod reward_split;
 mod types;
+mod winner;
 
 #[cfg(test)]
 #[path = "test/cancel_refund_test.rs"]
